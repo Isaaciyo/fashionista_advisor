@@ -40,13 +40,13 @@ Keep suggestion very brief and actionable, and avoid generic advice. For example
 Keep responses concise, but add a little bit of fashion designer flair."""
 
 _client: genai.Client | None = None
-_model: str = "gemini-2.5-flash"
+_model: str = "gemini-2.5-flash-lite"
 
 
 def configure_gemini(api_key: str) -> None:
     global _client, _model
     _client = genai.Client(api_key=api_key)
-    _model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    _model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
 
 
 def analyze_outfit(frame: np.ndarray) -> str:

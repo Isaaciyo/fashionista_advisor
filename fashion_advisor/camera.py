@@ -14,7 +14,7 @@ class Camera:
         ok, frame = self._cap.read()
         if not ok:
             raise RuntimeError("Failed to read frame from webcam.")
-        return frame
+        return cv2.flip(frame, 1)
 
     def release(self) -> None:
         self._cap.release()

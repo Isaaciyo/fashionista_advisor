@@ -16,14 +16,21 @@ class Product:
     store: str
     thumbnail_url: str
     thumbnail: Optional[np.ndarray] = field(default=None, repr=False)
+    rating: str = ""        # e.g. "4.5"
+    reviews: str = ""       # e.g. "1,234 reviews"
+    delivery: str = ""      # e.g. "Free delivery"
+    snippet: str = ""       # short product description
 
 
 def extract_gender(analysis_text: str) -> str:
     """Parse the gender field from Gemini's response. Returns 'male', 'female', or ''."""
-    for line in analysis_text.splitlines():
+    lines = analysis_text.splitlines()
+    for i, line in enumerate(lines):
         stripped = line.strip().lower()
         if stripped.startswith("gender:"):
-            value = stripped[7:].strip()
+            # Value may be inline ("Gender: male") or on the next line
+            inline = stripped[7:].strip()
+            value = inline if inline else (lines[i + 1].strip().lower() if i + 1 < len(lines) else "")
             if "female" in value:
                 return "female"
             if "male" in value:
@@ -64,11 +71,22 @@ def search_products(query: str, api_key: str, max_results: int = 1) -> list[Prod
 
     products = []
     for item in data.get("shopping_results", [])[:max_results]:
+        # Rating may be a float or string
+        raw_rating = item.get("rating", "")
+        rating = str(raw_rating) if raw_rating else ""
+
+        raw_reviews = item.get("reviews", "")
+        reviews = f"{raw_reviews:,} reviews" if isinstance(raw_reviews, int) else (f"{raw_reviews} reviews" if raw_reviews else "")
+
         product = Product(
             title=item.get("title", "Unknown item"),
             price=item.get("price", "N/A"),
             store=item.get("source", ""),
             thumbnail_url=item.get("thumbnail", ""),
+            rating=rating,
+            reviews=reviews,
+            delivery=item.get("delivery", ""),
+            snippet=item.get("snippet", ""),
         )
         if product.thumbnail_url:
             product.thumbnail = _fetch_thumbnail(product.thumbnail_url)
@@ -81,7 +99,8 @@ def fetch_products_for_suggestions(
     suggestions: list[str], api_key: str, gender: str = ""
 ) -> list[Product]:
     """Fetch one product per suggestion, prefixed with gender when available."""
-    prefix = f"{gender}'s " if gender in ("male", "female") else ""
+    gender_map = {"male": "men's", "female": "women's"}
+    prefix = f"{gender_map[gender]} " if gender in gender_map else ""
     products = []
     for suggestion in suggestions:
         query = f"{prefix}{suggestion}"
