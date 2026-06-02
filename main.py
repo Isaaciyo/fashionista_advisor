@@ -26,6 +26,12 @@ from fashion_advisor.product_search import (
     extract_suggestions,
     fetch_products_for_suggestions,
 )
+from fashion_advisor.outfit_storage import (
+    SavedOutfit,
+    load_recent_outfits,
+    save_outfit,
+    delete_outfit,
+)
 from fashion_advisor.overlay import (
     draw_hint_bar,
     draw_results_panel,
@@ -34,6 +40,10 @@ from fashion_advisor.overlay import (
     draw_expanded_card,
     draw_fingertip_cursor,
     draw_gesture_indicator,
+    draw_welcome_overlay,
+    draw_outfit_thumbnails,
+    draw_expanded_outfit,
+    draw_thumbsup_countdown,
 )
 from fashion_advisor.voice import (
     VoiceAdvisor,
@@ -45,6 +55,23 @@ load_dotenv()
 
 WINDOW_TITLE = "AI Fashion Advisor"
 DWELL_TIME = 1.0  # seconds finger must hover over a card to expand it
+
+
+def _extract_rating(text: str) -> str:
+    """Pull the Rating line out of Gemini's response, e.g. '7/10'."""
+    if not text:
+        return "N/A"
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.lower().startswith("rating:"):
+            val = s[7:].strip()
+            if val:
+                return val
+            # value might be on the next line
+            if i + 1 < len(lines):
+                return lines[i + 1].strip() or "N/A"
+    return "N/A"
 
 
 def _trigger_analysis(frame, state, lock, voice, serpapi_key):
@@ -115,19 +142,28 @@ def main() -> None:
         "error": None,
         "products": [],
         "products_appeared_at": None,
-        "expanded_product": None,  # Product currently shown in expanded view
+        "expanded_product": None,
     }
     lock = threading.Lock()
 
-    # Dwell tracking (main thread only — no lock needed)
+    # Outfit thumbnails — main-thread only, no lock needed
+    saved_outfits = load_recent_outfits()
+    expanded_outfit = None
+
+    # Dwell tracking for product cards (main thread only)
     hover_card_idx: int | None = None
     hover_start: float = 0.0
+
+    # Dwell tracking for outfit thumbnails (main thread only)
+    hover_outfit_idx: int | None = None
+    hover_outfit_start: float = 0.0
 
     with Camera() as cam:
         cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
 
         while True:
-            frame = cam.read()
+            raw_frame = cam.read()  # clean copy for saving
+            frame = raw_frame.copy()
             triggered, frame = gesture.process(frame)
 
             with lock:
@@ -140,6 +176,18 @@ def main() -> None:
 
             if triggered and not analyzing:
                 _trigger_analysis(frame, state, lock, voice, serpapi_key)
+
+            # --- Thumbs-up: save outfit ---
+            if gesture.thumbs_saved:
+                with lock:
+                    current_result = state["result"]
+                rating = _extract_rating(current_result)
+                outfit = save_outfit(raw_frame, rating)
+                saved_outfits = [outfit] + saved_outfits[:2]  # keep 3, newest first
+
+            # --- Welcome screen (before first analysis) ---
+            if not analyzing and not result and not error:
+                frame = draw_welcome_overlay(frame)
 
             # --- Side panel ---
             if result:
@@ -183,20 +231,81 @@ def main() -> None:
                 else:
                     hover_card_idx = None
 
-            if expanded_product is not None and gesture.fist_detected:
-                with lock:
-                    state["expanded_product"] = None
+            if gesture.fist_detected:
+                if expanded_product is not None:
+                    with lock:
+                        state["expanded_product"] = None
+                elif expanded_outfit is not None:
+                    expanded_outfit = None
 
-            elif not fingertip:
+            if not fingertip:
                 hover_card_idx = None
+                hover_outfit_idx = None
 
-            # --- Expanded card ---
+            # --- Outfit thumbnails + dwell ---
+            outfit_hit_boxes: list = []
+            if saved_outfits and expanded_product is None and expanded_outfit is None:
+                frame, outfit_hit_boxes = draw_outfit_thumbnails(
+                    frame, saved_outfits, hovered_idx=hover_outfit_idx
+                )
+
+            outfit_dwell_progress = 0.0
+            if (
+                fingertip
+                and outfit_hit_boxes
+                and expanded_outfit is None
+                and expanded_product is None
+            ):
+                fx, fy = fingertip
+                pointing_outfit: int | None = None
+                for idx, (ox1, oy1, ox2, oy2) in enumerate(outfit_hit_boxes):
+                    if ox1 <= fx <= ox2 and oy1 <= fy <= oy2:
+                        pointing_outfit = idx
+                        break
+
+                if pointing_outfit is not None:
+                    if hover_outfit_idx == pointing_outfit:
+                        elapsed = time.time() - hover_outfit_start
+                        outfit_dwell_progress = min(elapsed / DWELL_TIME, 1.0)
+                        if elapsed >= DWELL_TIME:
+                            expanded_outfit = saved_outfits[pointing_outfit]
+                            hover_outfit_idx = None
+                    else:
+                        hover_outfit_idx = pointing_outfit
+                        hover_outfit_start = time.time()
+                else:
+                    hover_outfit_idx = None
+
+            # --- Three-finger hold: delete most recent outfit ---
+            if gesture.three_finger_delete and saved_outfits:
+                target = saved_outfits[0]
+                delete_outfit(target.filepath)
+                saved_outfits = saved_outfits[1:]
+
+            # --- Expanded views ---
             if expanded_product is not None:
                 frame = draw_expanded_card(frame, expanded_product)
+            elif expanded_outfit is not None:
+                frame = draw_expanded_outfit(frame, expanded_outfit)
+
+            # --- Thumbs-up save countdown ---
+            if gesture.thumbs_up_progress > 0:
+                frame = draw_thumbsup_countdown(frame, gesture.thumbs_up_progress)
+
+            # --- Three-finger delete countdown ---
+            if gesture.three_finger_delete_progress > 0 and saved_outfits:
+                frame = draw_thumbsup_countdown(
+                    frame,
+                    gesture.three_finger_delete_progress,
+                    done_label="Deleted",
+                    hint="Keep three fingers up to delete",
+                    bar_color=(60, 60, 220),
+                )
 
             # --- Fingertip cursor ---
+            combined_dwell = max(dwell_progress, outfit_dwell_progress)
             if fingertip:
-                frame = draw_fingertip_cursor(frame, fingertip, dwell_progress)
+                frame = draw_fingertip_cursor(frame, fingertip, combined_dwell)
 
             # --- Other overlays ---
             if analyzing:
@@ -217,6 +326,7 @@ def main() -> None:
             if key == ord(" ") and not analyzing:
                 _trigger_analysis(frame, state, lock, voice, serpapi_key)
 
+    voice.stop()
     gesture.release()
     cv2.destroyAllWindows()
 

@@ -8,8 +8,11 @@ from mediapipe.tasks.python import vision
 
 PEACE_GESTURE = "Victory"
 COOLDOWN_SECONDS = 3.0
-FIST_CONFIDENCE = 0.65  # minimum score to count as a fist
+FIST_CONFIDENCE = 0.55  # minimum score to count as a fist
 FIST_FRAMES_REQUIRED = 2  # consecutive frames needed to confirm
+THUMBS_HOLD_SECONDS = 3.0
+THUMBS_CONFIDENCE = 0.60
+THREE_FINGER_HOLD_SECONDS = 5.0
 
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_MODEL_PATH = os.path.join(_BASE_DIR, "gesture_recognizer.task")
@@ -69,7 +72,17 @@ class GestureDetector:
         self.peace_detected: bool = False
         self.fist_detected: bool = False
         self.fingertip: tuple[int, int] | None = None
-        self._fist_frame_count: int = 0  # consecutive fist frames seen
+        self._fist_frame_count: int = 0
+        # Thumbs-up hold tracking
+        self.thumbs_up_progress: float = 0.0  # 0.0–1.0 over THUMBS_HOLD_SECONDS
+        self.thumbs_saved: bool = False        # True for exactly one frame when hold completes
+        self._thumbs_hold_start: float | None = None
+        self._thumbs_triggered: bool = False
+        # Three-finger point hold tracking
+        self.three_finger_delete: bool = False
+        self.three_finger_delete_progress: float = 0.0
+        self._three_finger_hold_start: float | None = None
+        self._three_finger_triggered: bool = False
 
     def process(self, frame: np.ndarray) -> tuple[bool, np.ndarray]:
         """
@@ -85,18 +98,26 @@ class GestureDetector:
 
         self.peace_detected = False
         self.fist_detected = False
+        self.thumbs_saved = False
+        self.three_finger_delete = False
         self.fingertip = None
         triggered = False
+        now = time.time()
 
         if not (result.gestures and result.hand_landmarks):
             self._fist_frame_count = 0
+            self._thumbs_hold_start = None
+            self._thumbs_triggered = False
+            self.thumbs_up_progress = 0.0
+            self._three_finger_hold_start = None
+            self._three_finger_triggered = False
+            self.three_finger_delete_progress = 0.0
 
         if result.gestures and result.hand_landmarks:
             top_gesture = result.gestures[0][0]
             landmarks = result.hand_landmarks[0]
             _draw_landmarks(frame, landmarks)
 
-            # Landmark 8 is the index fingertip
             tip = landmarks[8]
             self.fingertip = (int(tip.x * w), int(tip.y * h))
 
@@ -105,17 +126,48 @@ class GestureDetector:
 
             if gesture_name == PEACE_GESTURE:
                 self._fist_frame_count = 0
+                self._thumbs_hold_start = None
+                self._thumbs_triggered = False
+                self.thumbs_up_progress = 0.0
                 self.peace_detected = True
-                now = time.time()
                 if now - self._last_trigger >= self._cooldown:
                     self._last_trigger = now
                     triggered = True
             elif gesture_name == "Closed_Fist" and gesture_score >= FIST_CONFIDENCE:
                 self._fist_frame_count += 1
+                self._thumbs_hold_start = None
+                self._thumbs_triggered = False
+                self.thumbs_up_progress = 0.0
                 if self._fist_frame_count >= FIST_FRAMES_REQUIRED:
                     self.fist_detected = True
+            elif gesture_name == "Thumb_Up" and gesture_score >= THUMBS_CONFIDENCE:
+                self._fist_frame_count = 0
+                if self._thumbs_hold_start is None:
+                    self._thumbs_hold_start = now
+                elapsed = now - self._thumbs_hold_start
+                self.thumbs_up_progress = min(elapsed / THUMBS_HOLD_SECONDS, 1.0)
+                if elapsed >= THUMBS_HOLD_SECONDS and not self._thumbs_triggered:
+                    self._thumbs_triggered = True
+                    self.thumbs_saved = True
             else:
                 self._fist_frame_count = 0
+                self._thumbs_hold_start = None
+                self._thumbs_triggered = False
+                self.thumbs_up_progress = 0.0
+
+            # Three-finger point hold — landmark-based, runs on every hand frame
+            if _is_three_finger_point(landmarks):
+                if self._three_finger_hold_start is None:
+                    self._three_finger_hold_start = now
+                elapsed = now - self._three_finger_hold_start
+                self.three_finger_delete_progress = min(elapsed / THREE_FINGER_HOLD_SECONDS, 1.0)
+                if elapsed >= THREE_FINGER_HOLD_SECONDS and not self._three_finger_triggered:
+                    self._three_finger_triggered = True
+                    self.three_finger_delete = True
+            else:
+                self._three_finger_hold_start = None
+                self._three_finger_triggered = False
+                self.three_finger_delete_progress = 0.0
 
         return triggered, frame
 
@@ -125,6 +177,22 @@ class GestureDetector:
 
     def release(self) -> None:
         self._recognizer.close()
+
+
+def _is_three_finger_point(landmarks: list) -> bool:
+    """
+    Returns True when index, middle, and ring fingers are all extended
+    while the pinky is folded.
+    """
+    def extended(tip: int, pip: int) -> bool:
+        return landmarks[tip].y < landmarks[pip].y
+
+    index_up  = extended(8, 6)
+    middle_up = extended(12, 10)
+    ring_up   = extended(16, 14)
+    pinky_down = landmarks[20].y > landmarks[18].y
+
+    return index_up and middle_up and ring_up and pinky_down
 
 
 def _draw_landmarks(frame: np.ndarray, landmarks: list) -> None:
